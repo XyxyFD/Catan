@@ -28,6 +28,7 @@
     Array(14).fill('knight'), Array(5).fill('vp'),
     Array(2).fill('roadBuilding'), Array(2).fill('yearOfPlenty'), Array(2).fill('monopoly'));
   const ISLAND_BONUS = 2;
+  const LOG_MAX = 1500;
 
   class GameError extends Error {}
   const fail = m => { throw new GameError(m); };
@@ -58,15 +59,18 @@
   }
 
   const name = (g, i) => (g.players[i] ? g.players[i].name : '?');
-  function log(g, msg) {
+  // extra: { title, rows: [{ p, plus, minus }], kind, priv } – damit der Verlauf Karten übersichtlich zeigen kann
+  function log(g, msg, extra) {
     g.seq = (g.seq || 0) + 1;
-    g.log.push({ n: g.seq, msg, t: Date.now() });
-    if (g.log.length > 300) g.log.splice(0, g.log.length - 300);
+    const entry = Object.assign({ n: g.seq, msg, t: Date.now() }, extra);
+    if (g.status !== 'lobby') { entry.turn = g.turn; entry.cur = g.current; }
+    g.log.push(entry);
+    if (g.log.length > LOG_MAX) g.log.splice(0, g.log.length - LOG_MAX);
   }
   function mark(g, kind, key) { g.markSeq = (g.markSeq || 0) + 1; g.last = { kind, key, id: g.markSeq }; }
 
   // ---------- Geometrie-Helfer ----------
-  const graph = g => B.buildGraph(g.map.size);
+  const graph = g => B.buildGraph(g.map);
   const hexT = (g, k) => (g.map.hexes[k] ? g.map.hexes[k].t : null);
   const bAt = (g, vk) => g.pieces.v[vk];
   const eAt = (g, ek) => g.pieces.e[ek];
@@ -254,7 +258,7 @@
     islands = islands === 3 ? 3 : 2;
     const g = {
       version: STATE_VERSION, id, name: gameName || 'Neue Runde', hostId: host.id, status: 'lobby', createdAt: Date.now(),
-      settings: { size, islands, vpTarget: 13 },
+      settings: { size, islands, vpTarget: 14 },
       map: B.generateMap(size, islands), players: [], seq: 0, log: [],
     };
     addPlayer(g, host);
@@ -300,10 +304,10 @@
     Object.assign(g, {
       current: 0, turn: 0, phase: 'setup', status: 'playing', longestRoad: null, largestArmy: null,
       trade: null, devPlayed: false, shipMoved: false, freeRoads: 0, discards: {}, goldPending: {},
-      returnPhase: null, winner: null, last: null, robberFrom: null, robberMoved: null, lastSteal: null, lastTrade: null,
+      returnPhase: null, winner: null, last: null, robberFrom: null, robberMoved: null, lastTrade: null,
     });
     log(g, `🚩 Das Spiel beginnt! Reihenfolge: ${g.players.map(p => p.name).join(' → ')}.`);
-    log(g, `Aufbau: ${name(g, 0)} setzt die erste Siedlung (nur auf der Startinsel).`);
+    log(g, `Aufbau: ${name(g, 0)} setzt die erste Siedlung.`);
   }
 
   function lobbyAction(g, userId, p, a) {
@@ -361,10 +365,11 @@
       }
       case 'harbors':
         B.placeHarbors(m);
+        B.fixTokens(m);
         log(g, `⚓ ${pn} hat die Häfen neu verteilt.`);
         break;
       case 'setHarbor': {
-        const G = B.buildGraph(m.size), e = G.edges[a.edge];
+        const G = B.buildGraph(m), e = G.edges[a.edge];
         if (!e || !B.harborEdgeValid(m, a.edge)) fail('Häfen gehören an die Küste (Land neben Meer).');
         m.harbors = (m.harbors || []).filter(h => h.edge !== a.edge);
         if (a.htype === null || a.htype === undefined || a.htype === '') {
@@ -376,11 +381,12 @@
         m.harbors.forEach(h => { const he = G.edges[h.edge]; if (he) { used.add(he.a); used.add(he.b); } });
         if (used.has(e.a) || used.has(e.b)) fail('Zwei Häfen dürfen keine gemeinsame Ecke haben.');
         m.harbors.push({ edge: a.edge, type: a.htype });
+        B.fixTokens(m);
         log(g, `⚓ ${pn} hat einen ${a.htype === 'any' ? '3:1-Hafen' : '2:1-Hafen'} gesetzt.`);
         break;
       }
       case 'moveHarbor': {
-        const G = B.buildGraph(m.size), e = G.edges[a.to];
+        const G = B.buildGraph(m), e = G.edges[a.to];
         const h = (m.harbors || []).find(x => x.edge === a.from);
         if (!h) fail('Dort liegt kein Hafen.');
         if (!e || !B.harborEdgeValid(m, a.to)) fail('Häfen gehören an die Küste (Land neben Meer).');
@@ -389,6 +395,7 @@
         m.harbors.forEach(o => { const oe = o !== h && G.edges[o.edge]; if (oe) { used.add(oe.a); used.add(oe.b); } });
         if (used.has(e.a) || used.has(e.b)) fail('Zwei Häfen dürfen keine gemeinsame Ecke haben.');
         h.edge = a.to;
+        B.fixTokens(m);
         log(g, `⚓ ${pn} hat einen Hafen versetzt.`);
         break;
       }
@@ -466,7 +473,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
         else if (B.RESOURCE_OF[t]) gains[b.owner][B.RESOURCE_OF[t]]++;
       }
     }
-    gains.forEach((res, i) => { if (sumRes(res)) { addRes(g.players[i].res, res); log(g, `${name(g, i)} erhält ${fmtRes(res)}.`); } });
+    gains.forEach((res, i) => { if (sumRes(res)) { addRes(g.players[i].res, res); log(g, `${name(g, i)} erhält ${fmtRes(res)}.`, { rows: [{ p: i, plus: res }] }); } });
     g.goldPending = {};
     for (const o in gold) {
       g.goldPending[o] = gold[o];
@@ -493,7 +500,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     for (const r of RES) for (const o in claims[r]) got[o][r] += claims[r][o];
     let any = false;
     got.forEach((res, i) => {
-      if (sumRes(res)) { any = true; addRes(g.players[i].res, res); log(g, `${name(g, i)} erhält ${fmtRes(res)}.`); }
+      if (sumRes(res)) { any = true; addRes(g.players[i].res, res); log(g, `${name(g, i)} erhält ${fmtRes(res)}.`, { rows: [{ p: i, plus: res }] }); }
     });
     g.goldPending = {};
     for (const o in gold) {
@@ -513,7 +520,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     g.diceStats[sum]++;
     g.diceStatsBy[p][sum]++;
     g.lastRoll = { id: g.rollCount, by: p, dice: [d1, d2], sum, gains: g.players.map(() => emptyRes()), gold: {} };
-    log(g, `🎲 ${name(g, p)} würfelt ${d1} + ${d2} = ${sum}.`);
+    log(g, `🎲 ${name(g, p)} würfelt ${d1} + ${d2} = ${sum}.`, { kind: 'roll', sum });
     if (sum === 7) {
       g.returnPhase = 'main';
       const d = {};
@@ -552,7 +559,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     if (sumRes(r) !== n) fail(`Wähle genau ${n} Rohstoff(e).`);
     addRes(g.players[p].res, r);
     delete g.goldPending[p];
-    log(g, `💰 ${name(g, p)} wählt ${fmtRes(r)} aus dem Goldfluss.`);
+    log(g, `💰 ${name(g, p)} wählt ${fmtRes(r)} aus dem Goldfluss.`, { title: '💰 Goldfluss', rows: [{ p, plus: r }] });
     if (!Object.keys(g.goldPending).length) g.phase = g.returnPhase || 'main';
   }
 
@@ -598,10 +605,12 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
       if (pool.length) { got = B.pick(pool); g.players[t].res[got]--; g.players[p].res[got]++; }
     }
     const who = g.robberMoved === 'robber' ? '🥷 Räuber' : '🏴‍☠️ Pirat';
+    const priv = got ? {
+      ids: [p, t], msg: `${who}: ${name(g, p)} zieht bei ${name(g, t)} 1 ${RES_DE[got]}.`,
+      title: who, rows: [{ p, plus: { [got]: 1 } }, { p: t, minus: { [got]: 1 } }],
+    } : undefined;
     log(g, t === null ? `${who}: ${name(g, p)} hat ihn versetzt – niemand zum Ziehen da.`
-      : `${who}: ${name(g, p)} zieht bei ${name(g, t)} ${got ? 'eine Karte' : '– aber dort ist keine Karte'}.`);
-    g.stealSeq = (g.stealSeq || 0) + 1;
-    g.lastSteal = { id: g.stealSeq, thief: p, victim: t, res: got, piece: g.robberMoved };
+      : `${who}: ${name(g, p)} zieht bei ${name(g, t)} ${got ? 'eine Karte' : '– aber dort ist keine Karte'}.`, priv && { priv });
     g.robberMoved = null; g.robberFrom = null;
     g.phase = g.returnPhase || 'main';
   }
@@ -670,12 +679,9 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     const idx = pl.dev.findIndex(d => d.type === type);
     if (type === 'vp') fail('Siegpunktkarten werden nicht ausgespielt – sie zählen automatisch.');
     if (idx < 0) fail('Diese Karte hast du nicht.');
-    g.devSeq = (g.devSeq || 0) + 1;
-    g.lastDev = { id: g.devSeq, by: p, card: type };
     switch (type) {
       case 'knight':
         pl.knights++;
-        g.lastDev.knights = pl.knights;
         log(g, `⚔️ ${pl.name} spielt einen Ritter.`);
         updateLargestArmy(g, p);
         enterRobber(g, g.phase);
@@ -690,8 +696,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
         const need = emptyRes();
         pickRes.forEach(x => { need[x]++; });
         addRes(pl.res, need);
-        g.lastDev.res = need;
-        log(g, `🎁 ${pl.name} spielt Erfindung und nimmt ${fmtRes(need)}.`);
+        log(g, `🎁 ${pl.name} spielt Erfindung und nimmt ${fmtRes(need)}.`, { title: '🎁 Erfindung', rows: [{ p, plus: need }] });
         break;
       }
       case 'monopoly': {
@@ -700,8 +705,9 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
         let total = 0;
         const lost = g.players.map(() => 0);
         g.players.forEach((o, i) => { if (i !== p) { total += o.res[r]; lost[i] = o.res[r]; pl.res[r] += o.res[r]; o.res[r] = 0; } });
-        g.lastDev.res = r; g.lastDev.total = total; g.lastDev.lost = lost;
-        log(g, `💎 ${pl.name} spielt Monopol auf ${RES_DE[r]} und erhält ${total} Karten.`);
+        const rows = [{ p, plus: { [r]: total } }];
+        lost.forEach((n, i) => { if (n) rows.push({ p: i, minus: { [r]: n } }); });
+        log(g, `💎 ${pl.name} spielt Monopol auf ${RES_DE[r]} und erhält ${total} Karten.`, { title: `💎 Monopol auf ${RES_DE[r]}`, rows });
         break;
       }
       default: fail('Unbekannte Karte.');
@@ -718,7 +724,8 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     if (pl.res[give] < rate) fail(`Du brauchst ${rate} ${RES_DE[give]}.`);
     pl.res[give] -= rate;
     pl.res[get]++;
-    log(g, `🏦 ${pl.name} tauscht ${rate} ${RES_DE[give]} gegen 1 ${RES_DE[get]} mit der Bank.`);
+    log(g, `🏦 ${pl.name} tauscht ${rate} ${RES_DE[give]} gegen 1 ${RES_DE[get]} mit der Bank.`,
+      { title: `🏦 Banktausch ${rate}:1`, rows: [{ p, minus: { [give]: rate }, plus: { [get]: 1 } }] });
   }
 
   function tradePropose(g, p, a) {
@@ -747,7 +754,8 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     g.trade = null;
     g.tradeSeq = (g.tradeSeq || 0) + 1;
     g.lastTrade = { id: g.tradeSeq, from: t.from, to: p, give: t.give, get: t.get };
-    log(g, `🤝 Tausch: ${A.name} gibt ${fmtRes(t.give)} an ${P.name} und bekommt ${fmtRes(t.get)}.`);
+    log(g, `🤝 Tausch: ${A.name} gibt ${fmtRes(t.give)} an ${P.name} und bekommt ${fmtRes(t.get)}.`,
+      { title: '🤝 Tausch', rows: [{ p: t.from, minus: t.give, plus: t.get }, { p, minus: t.get, plus: t.give }] });
   }
 
   function tradeDecline(g, p) {
@@ -769,13 +777,13 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     g.current = (p + 1) % g.players.length;
     g.turn++;
     g.phase = 'roll';
-    log(g, `➡️ ${name(g, g.current)} ist am Zug.`);
+    log(g, `➡️ ${name(g, g.current)} ist am Zug.`, { kind: 'turn' });
   }
 
   function checkWin(g) {
     const p = g.current;
     if (vp(g, p, true) >= g.settings.vpTarget) {
-      g.status = 'finished'; g.phase = 'finished'; g.winner = p;
+      g.status = 'finished'; g.phase = 'finished'; g.winner = p; g.finishedAt = Date.now();
       log(g, `🏆 ${name(g, p)} gewinnt mit ${vp(g, p, true)} Siegpunkten!`);
     }
   }
@@ -844,6 +852,29 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
     if (g.status === 'playing' && g.phase !== 'setup') checkWin(g);
   }
 
+  const publicLog = entries => entries.map(e => { const c = Object.assign({}, e); delete c.priv; return c; });
+
+  // Alles, was von einem abgeschlossenen Spiel für Archiv und Gesamtstatistik aufgehoben wird.
+  function gameResult(g) {
+    const players = g.players.map((p, i) => {
+      const own = Object.values(g.pieces.v).filter(b => b.owner === i);
+      return {
+        name: p.name, color: p.color, vp: vp(g, i, true),
+        settlements: own.filter(b => b.type === 'settlement').length,
+        cities: own.filter(b => b.type === 'city').length,
+        longestRoad: g.longestRoad === i, largestArmy: g.largestArmy === i,
+        islandBonus: ISLAND_BONUS * (p.bonusIslands || []).length,
+        vpCards: (p.dev || []).filter(d => d.type === 'vp').length,
+        knights: p.knights || 0,
+      };
+    });
+    return JSON.parse(JSON.stringify({
+      name: g.name, createdAt: g.createdAt, finishedAt: g.finishedAt || null, vpTarget: g.settings.vpTarget,
+      winner: g.winner, turns: g.turn, rollCount: g.rollCount || 0, diceStats: g.diceStats || {},
+      diceStatsBy: g.diceStatsBy || [], players, map: g.map, pieces: g.pieces, log: publicLog(g.log),
+    }));
+  }
+
   // Ansicht für einen Spieler: fremde Handkarten nur als Anzahl.
   function viewFor(g, userId) {
     const v = JSON.parse(JSON.stringify(g));
@@ -859,12 +890,11 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
       });
       v.devDeckCount = (v.devDeck || []).length;
       delete v.devDeck;
-      if (v.lastSteal) {
-        v.lastSteal.hadCard = !!v.lastSteal.res;
-        if (me !== v.lastSteal.thief && me !== v.lastSteal.victim) v.lastSteal.res = null;
-      }
+      delete v.lastSteal; // Felder aus älteren Spielständen, die Karten verraten könnten
+      delete v.lastDev;
       if (v.phase === 'robber' && v.robberMoved) v.stealCandidates = stealCandidates(g, g.current);
     }
+    v.log = publicLog(v.log.map(e => (e.priv && e.priv.ids.includes(me) ? Object.assign({}, e, { msg: e.priv.msg, title: e.priv.title, rows: e.priv.rows }) : e)));
     v.undoCount = (g._undo || []).length;
     delete v._undo;
     return v;
@@ -873,7 +903,7 @@ gold: 'Erst müssen Gold-Rohstoffe gewählt werden.',
   return {
     RES, RES_DE, COSTS, DEV_DE, PIECE_DE, COLORS, ISLAND_BONUS, STATE_VERSION, GameError,
     emptyRes, sumRes, hasRes, fmtRes,
-    createGame, addPlayer, applyAction, viewFor,
+    createGame, addPlayer, applyAction, viewFor, gameResult,
     legalSpots, legalRoad, legalShip, legalSettlement, legalCity, movableShips, shipMoveTargets,
     tradeRate, vp, longestRoute, stealCandidates,
   };

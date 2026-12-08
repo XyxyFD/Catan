@@ -224,14 +224,52 @@ select:focus, input:focus { border-color: var(--accent); }
 .modal { width: min(520px, 100%); max-height: 100%; overflow-y: auto; position: relative; animation: popin .2s cubic-bezier(.2,.9,.3,1.2); }
 .modal.wide { width: min(900px, 100%); }
 .modal .close { position: absolute; top: 10px; right: 10px; }
-.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: min(380px, 100%); z-index: 9; border-radius: var(--radius) 0 0 var(--radius); overflow-y: auto; animation: slidein .2s ease-out; }
-.drawer .close { position: absolute; top: 10px; right: 10px; }
 @keyframes fadein { from { opacity: 0; } }
 @keyframes popin { from { opacity: 0; transform: scale(.9); } }
-@keyframes slidein { from { transform: translateX(40px); opacity: 0; } }
 
-.log { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
-.log div { padding: 6px 2px; border-bottom: 1px solid var(--line); }
+/* Verlauf (rechte Spalte) */
+.log-panel { width: 310px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+.log-panel.closed { display: none; }
+.log-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.log-head h3 { margin: 0; font-size: 16px; }
+.log { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.log-panel .log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 16px; }
+.history-log { max-height: 460px; overflow-y: auto; }
+.round-sep { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; color: var(--accent-2); font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .12em; }
+.round-sep::before, .round-sep::after { content: ""; flex: 1; border-top: 2px solid rgba(245,185,66,.45); }
+.turn-block { flex-shrink: 0; display: flex; flex-direction: column; gap: 4px; padding: 7px 9px; border-radius: 10px; background: rgba(255,255,255,.04); border: 1px solid var(--line); }
+.turn-block.latest { border-color: rgba(245,185,66,.55); background: rgba(245,185,66,.07); }
+.turn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line); font-weight: 700; }
+.turn-head:last-child { padding-bottom: 0; border-bottom: none; }
+.roll-badge { padding: 1px 9px; border-radius: 99px; background: #eef1f5; color: #1d2733; font-weight: 800; font-size: 14px; white-space: nowrap; }
+.roll-badge.seven { background: #d32f2f; color: #fff; }
+.log-line { opacity: .85; line-height: 1.35; }
+.log-title { font-weight: 700; margin-top: 2px; }
+.log-gain { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 1px 4px; border-radius: 6px; }
+.log-gain.mine { background: rgba(255,255,255,.09); }
+.log-gain .nm { white-space: nowrap; }
+.chips-res { display: flex; gap: 3px; flex-wrap: wrap; justify-content: flex-end; }
+.res-chip { padding: 1px 6px; border-radius: 6px; font-weight: 800; white-space: nowrap; text-shadow: 0 1px 2px rgba(0,0,0,.6); border: 2px solid transparent; }
+.res-chip.plus { border-color: rgba(120, 240, 150, .75); }
+.res-chip.minus { border-color: rgba(255, 110, 105, .9); opacity: .8; }
+
+/* Linke Spalte: Zug-Anzeige und Baukosten */
+.side-left { width: 250px; flex-shrink: 0; min-height: 0; overflow-y: auto; position: relative; z-index: 3; }
+.side-left.empty { display: none; }
+.costs-card { position: relative; margin: 0 8px 12px; padding: 12px; }
+.costs-card h3 { font-size: 15px; }
+.costs-card .close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; }
+.costs-card .cost-row { gap: 8px; padding: 6px 0; }
+.costs-card .cost-row svg { width: 34px; height: 30px; }
+.costs-card .mini-card { width: 22px; height: 26px; font-size: 13px; }
+
+/* Archiv */
+.history-main { max-width: 960px; margin: 24px auto; padding: 0 16px; display: flex; flex-direction: column; gap: 16px; }
+.history-teaser { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.history-teaser h2 { margin-bottom: 4px; }
+.history-item { color: var(--text); text-decoration: none; }
+.history-board { width: 100%; height: 620px; max-height: 75vh; }
+.table-wrap { overflow-x: auto; }
 
 .cost-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .cost-row svg { width: 46px; height: 40px; overflow: visible; flex-shrink: 0; }
@@ -278,7 +316,7 @@ table.st th:first-child, table.st td:first-child { text-align: left; }
 
 /* Zug-Anzeige: Kreis links neben dem Brett – eigene Spalte, verdeckt nichts */
 .turn {
-  width: 250px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center;
+  flex-shrink: 0; display: flex; flex-direction: column; align-items: center;
   gap: 12px; padding: 22px 12px; position: relative; z-index: 3;
 }
 .turn-ring {
@@ -304,6 +342,9 @@ table.st th:first-child, table.st td:first-child { text-align: left; }
 .turn-extra .btn { width: 100%; justify-content: center; }
 @media (max-width: 900px) {
   .stage { flex-direction: column; }
+  .side-left { width: auto; overflow: visible; }
+  .costs-card { max-height: 40vh; overflow-y: auto; }
+  .log-panel { position: absolute; top: 0; right: 0; bottom: 0; width: min(320px, 100%); z-index: 9; }
   .turn { width: auto; flex-direction: row; flex-wrap: wrap; justify-content: center; padding: 8px; gap: 8px; }
   .turn-ring { width: auto; height: auto; border-radius: 99px; flex-direction: row; padding: 6px 16px; gap: 8px; border-width: 4px; }
   .turn-ring .ic { font-size: 18px; }
@@ -331,6 +372,6 @@ table.st th:first-child, table.st td:first-child { text-align: left; }
 .hot-h.hover { fill: rgba(255,207,107,.4); }
 
 /* Gleiches Fenster neu gezeichnet: nicht erneut einblenden */
-#overlay.still .overlay-back, #overlay.still .modal, #overlay.still .drawer { animation: none; }
+#overlay.still .overlay-back, #overlay.still .modal { animation: none; }
 
 .dcard.played { background: linear-gradient(160deg, #4a4f5c, #2a2e38); opacity: .9; cursor: default; }
