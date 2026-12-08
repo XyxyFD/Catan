@@ -21,22 +21,24 @@
     'forest', 'pasture', 'fields'];
 
   // Spielfeld-Formen: 8 Zeilen, abwechselnd breit (cols) und schmal (cols-1), versetzt.
-  //   3 Spieler: 4x5 + 4x4 = 36 Felder (24 Land / 12 Meer), 4 Spieler: 4x6 + 4x5 = 44 Felder (30 Land / 14 Meer).
+  //   3 Spieler: 4x8 + 4x7 = 60 Felder (24 Land), 4 Spieler: 4x9 + 4x8 = 68 Felder (30 Land). Der Rest ist Meer.
   // Zahlen sind symmetrisch (2/12, 3/11, 4/10, 5/9, 6/8 gleich oft), Rohstoffe gleich verteilt.
   const SHAPES = {
     3: {
-      cols: 5, rowCount: 8,
-      sea: 12, terrains: { desert: 2, gold: 2, fields: 4, hills: 4, mountains: 4, pasture: 4, forest: 4 },
+      cols: 8, rowCount: 8,
+      terrains: { desert: 2, gold: 2, fields: 4, hills: 4, mountains: 4, pasture: 4, forest: 4 },
       numbers: { 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 8: 3, 9: 3, 10: 2, 11: 2, 12: 1 },
       harbors: { any: 3, specific: 5 },
     },
     4: {
-      cols: 6, rowCount: 8,
-      sea: 14, terrains: { desert: 2, gold: 3, fields: 5, hills: 5, mountains: 5, pasture: 5, forest: 5 },
+      cols: 9, rowCount: 8,
+      terrains: { desert: 2, gold: 3, fields: 5, hills: 5, mountains: 5, pasture: 5, forest: 5 },
       numbers: { 2: 2, 3: 3, 4: 3, 5: 3, 6: 3, 8: 3, 9: 3, 10: 3, 11: 3, 12: 2 },
       harbors: { any: 4, specific: 5 },
     },
   };
+  const MIN_CHANNEL = 2;   // mindestens so viele Wasserfelder zwischen zwei Inseln
+  const SIDE_SEA = 1;      // so viele Felder links und rechts bleiben immer Meer
   // Beim Generieren darf Gold nur diese (seltenen) Zahlen tragen – nie 5, 6, 8, 9. Manuelles Tauschen ist unbeschränkt.
   const GOLD_NUMBERS = [2, 3, 4, 10, 11, 12];
 
@@ -72,14 +74,15 @@
     return out;
   }
 
-  // Graph aus Ecken und Kanten – hängt nur von der Feldform ab.
-  const graphCache = {};
-  function buildGraph(size) {
-    size = size === 3 ? 3 : 4;
-    if (graphCache[size]) return graphCache[size];
+  // Graph aus Ecken und Kanten – wird aus den Feldern der Karte gebaut, damit auch Spielstände
+  // mit früheren Spielfeld-Formen weiter funktionieren.
+  const graphCache = new WeakMap();
+  function buildGraph(map) {
+    const cached = graphCache.get(map.hexes);
+    if (cached) return cached;
     const vertices = {}, edges = {}, hexVerts = {}, hexEdges = {};
-    for (const { q, r } of shapeCoords(size)) {
-      const key = hk(q, r), vs = [];
+    for (const key in map.hexes) {
+      const { q, r } = map.hexes[key], vs = [];
       for (const [dx, dy] of CORNERS) {
         const X = 2 * q + r + dx, Y = 3 * r + dy, vk = X + ',' + Y;
         vs.push(vk);
@@ -101,8 +104,9 @@
       }
       hexEdges[key] = es;
     }
-    graphCache[size] = { size, vertices, edges, hexVerts, hexEdges };
-    return graphCache[size];
+    const graph = { vertices, edges, hexVerts, hexEdges };
+    graphCache.set(map.hexes, graph);
+    return graph;
   }
 
   const SQ3 = Math.sqrt(3);
@@ -110,8 +114,8 @@
   function vertexPos(vk) { const p = vk.split(','); return { x: (+p[0]) * SQ3 / 2, y: (+p[1]) / 2 }; }
 
   // ---------- Inselgenerator ----------
-  // 1) Feld in N zusammenhängende Regionen aufteilen  2) zwischen Regionen genau einen Wasserstreifen
-  // 3) optional ein See im Inselinneren.
+  // Inseln wachsen von Startfeldern aus, bis die Landfläche erreicht ist. Dabei halten sie immer
+  // MIN_CHANNEL Wasserfelder Abstand zueinander; die Ränder links und rechts bleiben Meer.
   function components(keys, t) {
     const set = new Set(keys), comp = {}, sizes = [];
     for (const k of keys) {
@@ -130,89 +134,63 @@
     return { comp, sizes };
   }
 
-  function tryLayout(size, count) {
-    const coords = shapeCoords(size), keys = coords.map(c => hk(c.q, c.r)), set = new Set(keys);
-    let seeds = null, best = -1;
-    for (let i = 0; i < 80; i++) {
-      const cand = shuffle(coords.slice()).slice(0, count);
-      let minD = Infinity;
-      for (let a = 0; a < count; a++) for (let b = a + 1; b < count; b++) minD = Math.min(minD, hexDist(cand[a], cand[b]));
-      const score = minD + Math.random();
-      if (score > best) { best = score; seeds = cand; }
-    }
-    const region = {}, weight = [];
-    seeds.forEach((s, i) => { region[hk(s.q, s.r)] = i; weight.push((i === 0 ? 1.35 : 1) * (0.8 + Math.random() * 0.4)); });
-    let left = keys.length - count;
-    while (left > 0) {
-      const fronts = [];
-      for (let i = 0; i < count; i++) {
-        const f = new Map();
-        for (const k in region) {
-          if (region[k] !== i) continue;
-          for (const nk of neighborKeys(k)) if (set.has(nk) && region[nk] === undefined) f.set(nk, (f.get(nk) || 0) + 1);
-        }
-        fronts.push(f);
-      }
-      const able = [];
-      for (let i = 0; i < count; i++) if (fronts[i].size) able.push(i);
-      if (!able.length) return null;
-      const i = weightedPick(able, able.map(x => weight[x]));
-      const fk = [...fronts[i].keys()];
-      region[weightedPick(fk, fk.map(k => Math.pow(fronts[i].get(k), 2)))] = i;
-      left--;
-    }
-    const t = {};
-    keys.forEach(k => { t[k] = 'land'; });
-    // Schmalster Kanal: immer das Feld mit den meisten "fremden" Land-Nachbarn zu Wasser machen
-    const conflicts = k => neighborKeys(k).filter(nk => set.has(nk) && t[nk] === 'land' && region[nk] !== region[k]).length;
-    for (;;) {
-      let bestK = null, bestC = 0;
-      for (const k of shuffle(keys.slice())) {
-        if (t[k] !== 'land') continue;
-        const c = conflicts(k);
-        if (c > bestC) { bestC = c; bestK = k; }
-      }
-      if (!bestK) break;
-      t[bestK] = 'sea';
-    }
-    return adjustToTarget(keys, set, t, count, SHAPES[size].sea);
+  function innerKeys(size) {
+    const rows = {};
+    for (const c of shapeCoords(size)) (rows[c.r] = rows[c.r] || []).push(hk(c.q, c.r));
+    return [].concat(...Object.keys(rows).map(r => rows[r].slice(SIDE_SEA, rows[r].length - SIDE_SEA)));
   }
 
-  // Meeranteil exakt auf die Vorgabe der Anleitung bringen (Seen, Küstenfelder abtragen bzw. Meer auffüllen).
-  function adjustToTarget(keys, set, t, count, target) {
-    const seaCount = () => keys.filter(k => t[k] === 'sea').length;
-    const ok = () => { const { sizes } = components(keys, t); return sizes.length === count && Math.min(...sizes) >= 4; };
-    if (seaCount() > target) {
-      // zu viel Meer: Meerfelder, die nur an eine einzige Insel grenzen, wieder zu Land machen
-      for (let g = 0; g < 200 && seaCount() > target; g++) {
-        const c = shuffle(keys.filter(k => {
-          if (t[k] !== 'sea') return false;
-          const land = neighborKeys(k).filter(nk => set.has(nk) && t[nk] !== 'sea');
-          if (!land.length) return false;
-          const { comp } = components(keys, t);
-          return new Set(land.map(nk => comp[nk])).size === 1;
-        }));
-        if (!c.length) break;
-        t[c[0]] = 'land';
-        if (!ok()) t[c[0]] = 'sea';
+  function tryLayout(size, count) {
+    const cfg = SHAPES[size];
+    const landTotal = Object.values(cfg.terrains).reduce((s, n) => s + n, 0);
+    const allowed = new Set(innerKeys(size)), list = [...allowed];
+    const own = new Map(), sizes = [], lakes = new Set();
+    const free = (k, i) => {
+      if (!allowed.has(k) || own.has(k) || lakes.has(k)) return false;
+      const a = parseHex(k);
+      for (const [o, j] of own) if (j !== i && hexDist(a, parseHex(o)) <= MIN_CHANNEL) return false;
+      return true;
+    };
+    for (let i = 0; i < count; i++) {
+      let best = null, bestScore = -1;
+      for (let n = 0; n < 30; n++) {
+        const k = pick(list);
+        if (!free(k, i)) continue;
+        const score = Math.min(99, ...[...own.keys()].map(o => hexDist(parseHex(o), parseHex(k)))) + Math.random();
+        if (score > bestScore) { bestScore = score; best = k; }
       }
+      if (!best) return null;
+      own.set(best, i);
+      sizes.push(1);
     }
-    // Seen im Inselinneren (alle 6 Nachbarn Land)
-    let lakes = Math.random() < 0.6 ? (Math.random() < 0.3 ? 2 : 1) : 0;
-    while (lakes-- > 0 && seaCount() < target) {
-      const inner = keys.filter(k => t[k] === 'land' && neighborKeys(k).every(nk => set.has(nk) && t[nk] === 'land'));
-      if (inner.length) t[pick(inner)] = 'sea';
+    // ein Feld an eine Insel anbauen; kleinere Inseln sind eher dran, kompakte Formen bevorzugt
+    const grow = islands => {
+      for (const i of islands) {
+        const front = new Map();
+        for (const [k, j] of own) if (j === i) for (const nk of neighborKeys(k)) if (free(nk, i)) front.set(nk, (front.get(nk) || 0) + 1);
+        if (!front.size) continue;
+        const fk = [...front.keys()];
+        own.set(weightedPick(fk, fk.map(k => front.get(k) * front.get(k))), i);
+        sizes[i]++;
+        return true;
+      }
+      return false;
+    };
+    const turnOrder = () => sizes.map((s, i) => [s + Math.random() * 4, i]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+    while (own.size < landTotal) if (!grow(turnOrder())) return null;
+    if (Math.min(...sizes) < (count === 2 ? 9 : 6)) return null;
+    // manchmal ein See im Inselinneren; das Feld wird am Rand derselben Insel wieder angebaut
+    let lakeCount = Math.random() < 0.6 ? (Math.random() < 0.3 ? 2 : 1) : 0;
+    while (lakeCount-- > 0) {
+      const inner = [...own.keys()].filter(k => neighborKeys(k).every(nk => own.get(nk) === own.get(k)));
+      if (!inner.length) break;
+      const k = pick(inner), i = own.get(k);
+      own.delete(k); lakes.add(k);
+      if (!grow([i])) { own.set(k, i); lakes.delete(k); break; }
     }
-    // zu wenig Meer: Küstenfelder (bevorzugt am Rand) abtragen, ohne Inseln zu zerreißen
-    for (let g = 0; g < 400 && seaCount() < target; g++) {
-      const coast = keys.filter(k => t[k] === 'land' && neighborKeys(k).some(nk => !set.has(nk) || t[nk] === 'sea'));
-      if (!coast.length) break;
-      const k = pick(coast);
-      t[k] = 'sea';
-      if (!ok()) t[k] = 'land';
-    }
-    if (seaCount() !== target || !ok()) return null;
-    return t;
+    const t = {};
+    for (const c of shapeCoords(size)) { const k = hk(c.q, c.r); t[k] = own.has(k) ? 'land' : 'sea'; }
+    return components(Object.keys(t), t).sizes.length === count ? t : null;
   }
 
   function countRedAdjacent(assign) {
@@ -254,18 +232,18 @@
 
   // Hafen-Kanten: Land neben Meerfeld oder Land am Spielfeldrand (dort liegt das Meer-Rahmenteil)
   function harborEdgeValid(map, ek) {
-    const e = buildGraph(map.size).edges[ek];
+    const e = buildGraph(map).edges[ek];
     if (!e) return false;
     const ts = e.hexes.map(h => map.hexes[h].t);
     if (ts.length === 1) return isLand(ts[0]);
     return isLand(ts[0]) !== isLand(ts[1]);
   }
   function coastalEdges(map) {
-    return Object.keys(buildGraph(map.size).edges).filter(ek => harborEdgeValid(map, ek));
+    return Object.keys(buildGraph(map).edges).filter(ek => harborEdgeValid(map, ek));
   }
   // Richtung "aufs Meer hinaus" für eine Hafenkante (Einheits-Koordinaten)
   function harborGeometry(map, ek) {
-    const g = buildGraph(map.size), e = g.edges[ek];
+    const g = buildGraph(map), e = g.edges[ek];
     const a = vertexPos(e.a), b = vertexPos(e.b), mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     const landHex = e.hexes.find(h => isLand(map.hexes[h].t)) || e.hexes[0];
     const lh = map.hexes[landHex], lc = hexCenter(lh.q, lh.r);
@@ -276,7 +254,7 @@
   }
 
   function placeHarbors(map) {
-    const g = buildGraph(map.size), cfg = SHAPES[map.size];
+    const g = buildGraph(map), cfg = SHAPES[map.size];
     const types = [];
     for (let i = 0; i < cfg.harbors.any; i++) types.push('any');
     types.push(...shuffle(RESOURCES.slice()).slice(0, cfg.harbors.specific));
@@ -295,6 +273,18 @@
     map.harbors = harbors;
   }
 
+  // Meerfeld, in dem das Hafenschild einer Küstenkante liegt (null = liegt auf dem Rahmen)
+  const harborSeaHex = (map, ek) => buildGraph(map).edges[ek].hexes.find(h => map.hexes[h].t === 'sea') || null;
+  const isBorderHex = (map, k) => neighborKeys(k).some(nk => !map.hexes[nk]);
+
+  // Startplatz des Piraten: ein Meerfeld am Spielfeldrand, in dem kein Hafen liegt.
+  function pirateSpots(map) {
+    const taken = new Set((map.harbors || []).map(h => harborSeaHex(map, h.edge)));
+    const open = Object.keys(map.hexes).filter(k => map.hexes[k].t === 'sea' && !taken.has(k));
+    const border = open.filter(k => isBorderHex(map, k));
+    return border.length ? border : open;
+  }
+
   // Nach Änderungen im Editor: Zahlen, Räuber, Pirat und Häfen konsistent halten.
   function fixTokens(map) {
     for (const k in map.hexes) { const h = map.hexes[k]; if (!isProducing(h.t)) h.n = null; }
@@ -303,11 +293,9 @@
       // Räuber startet in der Wüste; gibt es keine, auf einem beliebigen Landfeld (sonst fehlt er auf dem Brett)
       map.robber = keys.find(k => map.hexes[k].t === 'desert') || keys.find(k => map.hexes[k].n === 12) || keys.find(k => isLand(map.hexes[k].t)) || null;
     }
-    if (!map.pirate || !map.hexes[map.pirate] || isLand(map.hexes[map.pirate].t)) {
-      const seas = keys.filter(k => map.hexes[k].t === 'sea');
-      map.pirate = seas.length ? pick(seas) : null;
-    }
     map.harbors = (map.harbors || []).filter(h => harborEdgeValid(map, h.edge));
+    const spots = pirateSpots(map);
+    if (!spots.includes(map.pirate)) map.pirate = spots.length ? pick(spots) : null;
   }
 
   function generateMap(size, islands) {
@@ -315,7 +303,7 @@
     islands = islands === 3 ? 3 : 2;
     const cfg = SHAPES[size];
     let layout = null;
-    for (let a = 0; a < 2000 && !layout; a++) layout = tryLayout(size, islands);
+    for (let a = 0; a < 5000 && !layout; a++) layout = tryLayout(size, islands);
     if (!layout) throw new Error('Konnte keine Karte erzeugen');
     const hexes = {};
     for (const c of shapeCoords(size)) { const k = hk(c.q, c.r); hexes[k] = { q: c.q, r: c.r, t: layout[k] === 'sea' ? 'sea' : null, n: null }; }
@@ -350,6 +338,6 @@
     DIRS, RESOURCES, RESOURCE_OF, LAND_TERRAINS, ALL_TERRAINS, NUMBERS, SHAPES,
     hk, parseHex, hexDist, neighbors, isLand, isProducing, shuffle, pick,
     shapeCoords, buildGraph, hexCenter, vertexPos,
-    generateMap, assignNumbers, placeHarbors, fixTokens, coastalEdges, harborEdgeValid, harborGeometry, computeIslands,
+    generateMap, assignNumbers, placeHarbors, fixTokens, coastalEdges, harborEdgeValid, harborGeometry, harborSeaHex, computeIslands,
   };
 });

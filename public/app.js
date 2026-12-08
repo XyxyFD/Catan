@@ -33,16 +33,19 @@
     bank: { give: 'wood', get: 'ore' },
     discard: E.emptyRes(), gold: E.emptyRes(),
     devUI: null, yop: ['wood', 'wood'], mono: 'wood',
-    lastPulse: null, seen: {}, popups: [], panel: null,
+    lastPulse: null, seen: {}, panel: null,
+    logOpen: window.innerWidth > 900, costsOpen: false, // Verlauf rechts ist standardmäßig offen
+    hist: null, // 'list' oder ID eines archivierten Spiels
     rolling: null, pendingState: null, overlayKey: null,
   };
   let socket = null;
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const WAYS = { 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1 };
+  const SUMS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
   const miniCards = res => RES.filter(r => res[r]).map(r => Array(res[r]).fill(`<span class="mini-card" style="background:${RI[r].bg}" title="${RI[r].de}">${RI[r].icon}</span>`).join('')).join('');
   const colorOf = (g, i) => (g.players[i] && g.players[i].color) || '#999';
   const colorById = id => (E.COLORS.find(c => c.id === id) || { hex: '#999' }).hex;
-  const nameOf = (g, i) => (i === g.me ? 'Du' : esc(g.players[i].name));
 
   function toast(msg, type) {
     const c = document.getElementById('toasts');
@@ -64,9 +67,9 @@
   function connect() {
     if (socket) return;
     socket = io();
-    socket.on('connect', () => { socket.emit('lobby:list'); if (st.gameId) socket.emit('game:open', { id: st.gameId }); });
+    socket.on('connect', () => { socket.emit('lobby:list'); if (st.gameId) socket.emit('game:open', { id: st.gameId }); if (st.hist) loadHistory(); });
     socket.on('connect_error', err => { if (err && err.message === 'unauthorized') { socket.disconnect(); socket = null; st.me = null; render(); } });
-    socket.on('games', list => { st.games = list; if (!st.gameId) renderLobby(); });
+    socket.on('games', list => { st.games = list; if (!st.gameId && !st.hist) renderLobby(); });
     socket.on('state', g => { if (g.id === st.gameId) onState(g); });
     socket.on('gameMissing', id => { if (id === st.gameId) { toast('Dieses Spiel gibt es nicht (mehr).', 'error'); location.hash = ''; } });
   }
@@ -77,30 +80,29 @@
     });
   }
 
-  // Neue Zustände: Bei einem neuen Wurf rollen die Würfel erst eine Weile, dann wird der Zustand übernommen.
+  // Neue Zustände: Bei einem neuen Wurf rollen die Würfel erst eine Weile (unten im Dock), dann wird der Zustand übernommen.
   function onState(g) {
     if (st.rolling) { st.pendingState = g; return; }
     const seen = st.seen[g.id];
-    if (!seen) { // beim ersten Laden keine alten Popups zeigen
-      st.seen[g.id] = { roll: g.lastRoll ? g.lastRoll.id : 0, steal: g.lastSteal ? g.lastSteal.id : 0, trade: g.lastTrade ? g.lastTrade.id : 0, dev: g.lastDev ? g.lastDev.id : 0 };
+    if (!seen) { // beim ersten Laden nicht noch einmal animieren
+      st.seen[g.id] = { roll: g.lastRoll ? g.lastRoll.id : 0, trade: g.lastTrade ? g.lastTrade.id : 0 };
       applyState(g);
       return;
     }
     if (g.lastRoll && g.lastRoll.id > seen.roll && st.g && g.status === 'playing') {
       seen.roll = g.lastRoll.id;
-      st.rolling = { roll: g.lastRoll, by: g.players[g.lastRoll.by].name };
+      const rolling = st.rolling = { by: g.players[g.lastRoll.by].name };
       st.pendingState = g;
-      renderOverlay();
       renderDock();
+      renderOverlay();
       const tick = setInterval(() => {
         const el = document.getElementById('rollDice');
-        if (el) el.innerHTML = dieFace(1 + Math.floor(Math.random() * 6), false, true, true) + dieFace(1 + Math.floor(Math.random() * 6), true, true, true);
+        if (el) el.innerHTML = spinningDice();
       }, 90);
       setTimeout(() => {
         clearInterval(tick);
-        const roll = st.rolling.roll;
+        if (st.rolling !== rolling) return; // inzwischen das Spiel verlassen
         st.rolling = null;
-        st.popups.unshift({ type: 'roll', data: roll });
         const next = st.pendingState;
         st.pendingState = null;
         applyState(next);
@@ -118,16 +120,10 @@
     if (g.phase === 'discard' && (!prev || prev.phase !== 'discard')) st.discard = E.emptyRes();
     if (g.phase === 'gold' && (!prev || prev.phase !== 'gold')) st.gold = E.emptyRes();
     if (seen && g.lastRoll && g.lastRoll.id > seen.roll) seen.roll = g.lastRoll.id;
-    // Neue Popups kommen vor noch nicht bestätigte ältere; die älteren erscheinen danach.
-    const fresh = [];
-    if (seen && g.lastDev && g.lastDev.id > (seen.dev || 0)) { seen.dev = g.lastDev.id; fresh.push({ type: 'dev', data: g.lastDev }); }
-    if (seen && g.lastSteal && g.lastSteal.id > seen.steal) { seen.steal = g.lastSteal.id; fresh.push({ type: 'steal', data: g.lastSteal }); }
     if (seen && g.lastTrade && g.lastTrade.id > seen.trade) {
       seen.trade = g.lastTrade.id;
-      fresh.push({ type: 'trade', data: g.lastTrade });
-      if (st.panel === 'trade') st.panel = null;
+      if (st.panel === 'trade') st.panel = null; // eigenes Handelsfenster nach Abschluss zumachen
     }
-    if (fresh.length) st.popups.unshift(...fresh);
     if (prev && g.status === 'playing' && g.me >= 0 && g.current === g.me && (prev.current !== g.me || prev.status !== 'playing')) toast('Du bist am Zug!', 'turn');
     if (prev && prev.status === 'lobby' && g.status === 'playing') toast('Das Spiel beginnt!', 'turn');
     st.g = g;
@@ -138,12 +134,16 @@
   function route() {
     const m = location.hash.match(/^#game\/(\d+)/);
     const id = m ? Number(m[1]) : null;
+    const h = location.hash.match(/^#history(?:\/(\d+))?/);
+    st.hist = h ? (h[1] ? Number(h[1]) : 'list') : null;
     if (id !== st.gameId) {
-      st.gameId = id; st.g = null; st.mode = null; st.panel = null; st.popups = []; st.rolling = null; st.pendingState = null;
+      st.gameId = id; st.g = null; st.mode = null; st.panel = null; st.rolling = null; st.pendingState = null;
       st.ed.sel = null; st.ed.size = null; st.ed.islands = null;
       if (socket && socket.connected) { if (id) socket.emit('game:open', { id }); else { socket.emit('game:close'); socket.emit('lobby:list'); } }
     }
+    if (st.hist) $app.innerHTML = '<div class="loading">Lade Archiv …</div>';
     render();
+    if (st.hist && st.me && socket && socket.connected) loadHistory();
   }
   window.addEventListener('hashchange', route);
 
@@ -153,6 +153,7 @@
       if (!st.g) { $app.innerHTML = '<div class="loading">Lade Spiel …</div>'; return; }
       return renderGame();
     }
+    if (st.hist) return; // die Archiv-Seiten zeichnen sich selbst, sobald die Daten da sind
     renderLobby();
   }
 
@@ -181,7 +182,7 @@
 
   // ---------- Lobby ----------
   function renderLobby() {
-    if (!st.me || st.gameId) return;
+    if (!st.me || st.gameId || st.hist) return;
     if (!document.getElementById('gameList')) {
       $app.innerHTML = `
         <header class="topbar"><div class="brand">⛵ Inselrunde</div><div class="spacer"></div>
@@ -198,6 +199,9 @@
             </form>` : `<h2>Hallo ${esc(st.me.name)}!</h2><div class="muted">Felix erstellt die Spiele und die Karte. Sobald ein Spiel da ist, kannst du rechts beitreten.</div>`}
           </section>
           <section class="card"><h2>Spiele</h2><div id="gameList"></div></section>
+          <section class="card history-teaser"><div class="grow"><h2>🏆 Gesamtstatistik &amp; Spielarchiv</h2>
+            <div class="muted">Siege, Würfelstatistik und alle abgeschlossenen Spiele.</div></div>
+            <a class="btn primary" href="#history">Ansehen</a></section>
         </main>`;
       document.getElementById('logoutBtn').onclick = logout;
       const cf = document.getElementById('createForm');
@@ -217,13 +221,13 @@
         if (b.dataset.a === 'delete' && confirm('Spiel wirklich löschen?')) socket.emit('game:delete', { id }, res => { if (res && res.error) toast(res.error, 'error'); });
       };
     }
-    const statusDe = { lobby: 'Karte wird erstellt', playing: 'läuft', finished: 'beendet' };
+    const statusDe = { lobby: 'Karte wird erstellt', playing: 'läuft' };
     document.getElementById('gameList').innerHTML = st.games.length ? st.games.map(g => {
       const joined = g.players.some(p => p.id === st.me.id);
       return `<div class="game-item"><div class="info">
           <div class="name">${esc(g.name)} <span class="badge ${g.status}">${statusDe[g.status]}</span></div>
           <div class="muted">${g.players.map(p => esc(p.name)).join(', ')} · ${g.size === 3 ? 'kleines' : 'großes'} Feld · ${g.islands} Inseln
-          ${g.current ? ' · am Zug: ' + esc(g.current) : ''}${g.winner ? ' · 🏆 ' + esc(g.winner) : ''}</div></div>
+          ${g.current ? ' · am Zug: ' + esc(g.current) : ''}</div></div>
         ${g.status === 'lobby' && !joined && g.players.length < 4 ? `<button class="btn ok small" data-a="join" data-id="${g.id}">Beitreten</button>` : ''}
         <button class="btn small" data-a="open" data-id="${g.id}">${joined ? 'Öffnen' : 'Zuschauen'}</button>
         ${g.hostId === st.me.id ? `<button class="btn danger small" data-a="delete" data-id="${g.id}">🗑</button>` : ''}</div>`;
@@ -239,14 +243,16 @@
             <a href="#" class="btn small">← Lobby</a><div class="title" id="gameTitle"></div>
             <div class="chips" id="chips"></div>
             <div class="row">
-              <button class="btn small" data-a="panel" data-v="costs">🧾 Baukosten</button>
+              <button class="btn small" data-a="toggleCosts" id="costsBtn">🧾 Baukosten</button>
               <button class="btn small" data-a="panel" data-v="stats">📊 Statistik</button>
-              <button class="btn small" data-a="panel" data-v="log">📜 Verlauf</button>
+              <button class="btn small" data-a="toggleLog" id="logBtn">📜 Verlauf</button>
             </div>
           </header>
           <div class="stage" id="stage">
-            <aside class="turn" id="turn"></aside>
+            <div class="side-left" id="sideLeft"><aside class="turn" id="turn"></aside><div id="costs"></div></div>
             <div class="board-wrap"><svg id="board" xmlns="http://www.w3.org/2000/svg"></svg></div>
+            <aside class="log-panel" id="logPanel"><div class="log-head"><h3>📜 Spielverlauf</h3><button class="btn icon" data-a="toggleLog" title="Verlauf schließen">✕</button></div>
+              <div class="log" id="logList"></div></aside>
             <div id="overlay"></div>
           </div>
           <footer class="dock" id="dock"></footer>
@@ -262,7 +268,68 @@
     renderChips();
     renderStatus();
     renderDock();
+    renderCosts();
+    renderLog();
     renderOverlay();
+  }
+
+  // ---------- Baukosten (links) und Verlauf (rechts) ----------
+  function renderCosts() {
+    const g = st.g, el = document.getElementById('costs');
+    document.getElementById('costsBtn').classList.toggle('active', st.costsOpen);
+    document.getElementById('sideLeft').classList.toggle('empty', g.status === 'lobby' && !st.costsOpen);
+    if (!st.costsOpen) { el.innerHTML = ''; return; }
+    const color = g.me >= 0 && g.players[g.me].color ? g.players[g.me].color : colorById(g.players[0].colorId);
+    const row = (icon, name, cost, info) => `<div class="cost-row">${icon}<div class="grow"><div class="name">${name} <span class="muted">${info}</span></div><div class="cost-res">${miniCards(cost)}</div></div></div>`;
+    el.innerHTML = `<div class="costs-card card"><button class="btn icon close" data-a="toggleCosts">✕</button><h3>🧾 Baukosten</h3>
+      ${row(pieceIcon('road', color), 'Straße', E.COSTS.road, '')}
+      ${row(pieceIcon('ship', color), 'Schiff', E.COSTS.ship, '')}
+      ${row(pieceIcon('settlement', color), 'Siedlung', E.COSTS.settlement, '1 ⭐')}
+      ${row(pieceIcon('city', color), 'Stadt', E.COSTS.city, '2 ⭐')}
+      ${row('<svg viewBox="-24 -30 48 48"><text x="0" y="0" font-size="30" text-anchor="middle">📜</text></svg>', 'Entwicklung', E.COSTS.dev, '')}
+      <div class="muted" style="margin-top:8px">Längste Handelsstraße (ab 5) +2<br>Größte Rittermacht (ab 3) +2<br>Neue Insel besiedeln +${E.ISLAND_BONUS}<br>Ziel: ${g.settings.vpTarget} ⭐</div></div>`;
+  }
+
+  const gainChips = (res, sign) => RES.filter(r => res && res[r])
+    .map(r => `<span class="res-chip ${sign === '−' ? 'minus' : 'plus'}" style="background:${RI[r].bg}" title="${RI[r].de}">${sign}${res[r]} ${RI[r].icon}</span>`).join('');
+
+  // Verlauf nach Zügen gruppiert (neuester Zug oben), mit Trennlinie je Runde. players: [{ name, color }]
+  function logHtml(entries, players, me) {
+    const dot = i => `<span class="dot-s" style="background:${(players[i] && (players[i].color || colorById(players[i].colorId))) || '#999'}"></span>`;
+    const who = i => `${dot(i)}<b>${players[i] ? esc(players[i].name) : '?'}</b>`;
+    const line = e => {
+      if (!e.rows) return `<div class="log-line">${esc(e.msg)}</div>`;
+      return (e.title ? `<div class="log-title">${esc(e.title)}</div>` : '') + e.rows.map(r =>
+        `<div class="log-gain ${r.p === me ? 'mine' : ''}"><span class="nm">${who(r.p)}</span><span class="chips-res">${gainChips(r.minus, '−')}${gainChips(r.plus, '+')}</span></div>`).join('');
+    };
+    const groups = [];
+    for (const e of entries) {
+      const key = e.turn === undefined ? 'pre' : e.turn;
+      let grp = groups[groups.length - 1];
+      if (!grp || grp.key !== key) groups.push(grp = { key, cur: e.cur, sum: null, items: [] });
+      if (e.kind === 'roll') grp.sum = e.sum;
+      else if (e.kind !== 'turn') grp.items.push(e);
+    }
+    let html = '', lastRound = null;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const grp = groups[i];
+      let head = '';
+      if (grp.key === 0) head = '<div class="turn-head">🏗️ Aufbau</div>';
+      else if (grp.key !== 'pre') {
+        const round = Math.floor((grp.key - 1) / players.length) + 1;
+        if (round !== lastRound) { html += `<div class="round-sep"><span>Runde ${round}</span></div>`; lastRound = round; }
+        head = `<div class="turn-head"><span>${who(grp.cur)} <span class="muted">· Zug ${grp.key}</span></span>${grp.sum ? `<span class="roll-badge ${grp.sum === 7 ? 'seven' : ''}">🎲 ${grp.sum}</span>` : ''}</div>`;
+      }
+      html += `<div class="turn-block ${i === groups.length - 1 ? 'latest' : ''}">${head}${grp.items.map(line).join('')}</div>`;
+    }
+    return html || '<div class="muted">Noch nichts passiert.</div>';
+  }
+
+  function renderLog() {
+    const g = st.g;
+    document.getElementById('logBtn').classList.toggle('active', st.logOpen);
+    document.getElementById('logPanel').classList.toggle('closed', !st.logOpen);
+    if (st.logOpen) document.getElementById('logList').innerHTML = logHtml(g.log, g.players, g.me);
   }
 
   // ---------- Brett ----------
@@ -323,9 +390,8 @@
     return hot;
   }
 
-  function drawBoard() {
-    const g = st.g, m = g.map, G = B.buildGraph(m.size);
-    const svg = document.getElementById('board');
+  function drawBoard(g = st.g, svg = document.getElementById('board')) {
+    const m = g.map, G = B.buildGraph(m);
     const editing = g.status === 'lobby' && g.hostId === st.me.id;
     const hot = computeHot(g);
     const keys = Object.keys(m.hexes);
@@ -360,10 +426,12 @@
     }
 
     let harbors = '';
+    const harborSpots = []; // Mittelpunkte der Hafenschilder, damit der Pirat sie nicht verdeckt
     for (const hb of m.harbors) {
       if (!G.edges[hb.edge]) continue;
       const geo = B.harborGeometry(m, hb.edge);
       const a = { x: geo.a.x * S, y: geo.a.y * S }, b = { x: geo.b.x * S, y: geo.b.y * S }, mid = { x: geo.mid.x * S, y: geo.mid.y * S };
+      harborSpots.push({ x: mid.x + geo.dir.x * S * 0.62, y: mid.y + geo.dir.y * S * 0.62 });
       harbors += A.harbor(a, b, mid, geo.dir, S, (x, y) => hb.type === 'any'
         ? `<text x="${x}" y="${y + 6}" font-size="17" font-weight="800" text-anchor="middle" fill="#3b2a17">3:1</text>`
         : `<text x="${x}" y="${y + 1}" font-size="16" text-anchor="middle">${RI[hb.type].icon}</text><text x="${x}" y="${y + 14}" font-size="11" font-weight="800" text-anchor="middle" fill="#3b2a17">2:1</text>`);
@@ -396,7 +464,8 @@
     }
     if (m.pirate && m.hexes[m.pirate]) {
       const c = hexPx(m.hexes[m.pirate].q, m.hexes[m.pirate].r);
-      thieves += `<g transform="translate(${c.x},${c.y}) scale(${S / 45})" ${grab ? 'data-rob="pirate" style="cursor:grab"' : 'pointer-events="none"'}>${grab ? '<circle r="26" fill="rgba(255,207,107,.25)" stroke="#ffcf6b" stroke-width="2"/>' : ''}${A.pirate()}</g>`;
+      const spot = pirateSpot(c, harborSpots);
+      thieves += `<g transform="translate(${spot.x},${spot.y}) scale(${S / spot.shrink})" ${grab ? 'data-rob="pirate" style="cursor:grab"' : 'pointer-events="none"'}>${grab ? '<circle r="26" fill="rgba(255,207,107,.25)" stroke="#ffcf6b" stroke-width="2"/>' : ''}${A.pirate()}</g>`;
     }
 
     let overlay = '';
@@ -436,6 +505,19 @@
     for (const vk of hot.v) { const p = vPx(vk); overlay += `<circle class="hot-v" data-v="${vk}" cx="${p.x}" cy="${p.y}" r="${S * 0.18}"/>`; }
 
     svg.innerHTML = svgDefs() + frame + tiles + harbors + tokens + routes + buildings + overlay + thieves;
+  }
+
+  // Liegt ein Hafenschild im Feld des Piraten, rückt er auf die abgewandte Seite und wird etwas kleiner.
+  function pirateSpot(c, harborSpots) {
+    const near = harborSpots.filter(h => Math.hypot(h.x - c.x, h.y - c.y) < S);
+    if (!near.length) return { x: c.x, y: c.y, shrink: 45 };
+    let best = null, bestD = -1;
+    for (let i = 0; i < 12; i++) {
+      const a = Math.PI / 6 * i, p = { x: c.x + Math.cos(a) * S * 0.5, y: c.y + Math.sin(a) * S * 0.5 };
+      const d = Math.min(...near.map(h => Math.hypot(h.x - p.x, h.y - p.y)));
+      if (d > bestD) { bestD = d; best = p; }
+    }
+    return { x: best.x, y: best.y, shrink: 58 };
   }
 
   function numberToken(x, y, n, editKey) {
@@ -641,13 +723,17 @@
     return s + '</div>';
   }
 
+  const spinningDice = () => dieFace(1 + Math.floor(Math.random() * 6), false, false, true) + dieFace(1 + Math.floor(Math.random() * 6), true, false, true);
+
   function renderDock() {
     const g = st.g, el = document.getElementById('dock');
     if (g.status === 'lobby') { el.innerHTML = lobbyDock(g); return; }
     const me = g.me, my = me >= 0 ? g.players[me] : null, myTurn = myTurnNow(g);
     let h = '<div class="dock-sec"><div class="sec-title">Würfel</div><div class="dice-row">';
-    h += g.dice ? dieFace(g.dice[0]) + dieFace(g.dice[1], true) : '<span class="muted">–</span>';
+    if (st.rolling) h += `<span class="dice-row" id="rollDice">${spinningDice()}</span>`;
+    else h += g.dice ? `${dieFace(g.dice[0])}${dieFace(g.dice[1], true)}<span class="dice-sum">${g.dice[0] + g.dice[1]}</span>` : '<span class="muted">–</span>';
     h += '</div>';
+    if (st.rolling) h += `<div class="muted">${esc(st.rolling.by)} würfelt …</div>`;
     if (myTurn && g.phase === 'roll') h += `<button class="btn primary" data-a="roll" ${st.rolling ? 'disabled' : ''}>🎲 Würfeln</button>`;
     else if (myTurn && (g.phase === 'main' || (g.phase === 'setup' && g.setup.expect === 'done'))) {
       const mustBuild = g.phase === 'main' && g.freeRoads > 0 && (my.left.road > 0 && E.legalSpots(g, me, 'road').length > 0 || my.left.ship > 0 && E.legalSpots(g, me, 'ship').length > 0);
@@ -779,89 +865,16 @@
     return ['', ''];
   }
 
-  function popupHtml(g, p) {
-    if (p.type === 'roll') {
-      const lr = p.data, anyGain = lr.gains.some(r => E.sumRes(r) > 0) || Object.keys(lr.gold || {}).length;
-      let body = `<div class="row" style="justify-content:center;gap:14px;margin:6px 0 10px">${dieFace(lr.dice[0], false, true)}${dieFace(lr.dice[1], true, true)}<div class="dice-sum big-sum">${lr.sum}</div></div>
-        <div class="center muted">${nameOf(g, lr.by)} ${lr.by === g.me ? 'hast' : 'hat'} gewürfelt</div>`;
-      if (lr.sum === 7) body += `<div class="gain-row"><span style="font-size:22px">🥷</span><div><b>Räuber!</b> Wer mehr als 7 Karten hat, wirft die Hälfte ab. Danach wird Räuber oder Pirat versetzt.</div></div>`;
-      else {
-        body += g.players.map((pl, i) => {
-          const gain = lr.gains[i] || {}, gold = (lr.gold || {})[i], has = E.sumRes(gain) > 0 || gold;
-          return `<div class="gain-row ${has ? '' : 'none'}"><span class="dot" style="background:${pl.color}"></span><span class="nm">${esc(pl.name)}${i === g.me ? ' (du)' : ''}</span>
-            <div class="cards">${has ? miniCards(gain) + (gold ? `<span class="mini-card" style="background:linear-gradient(160deg,#ffe58a,#c8941a)">💰</span><span class="muted">×${gold} Gold – frei wählbar</span>` : '') : '<span class="muted">bekommt nichts</span>'}</div></div>`;
-        }).join('');
-        if (!anyGain) body += '<div class="center muted" style="margin-top:8px">Niemand bekommt etwas.</div>';
-      }
-      return body;
-    }
-    if (p.type === 'steal') {
-      const s = p.data, piece = s.piece === 'pirate' ? 'Pirat' : 'Räuber', icon = s.piece === 'pirate' ? '🏴‍☠️' : '🥷';
-      let msg;
-      if (s.victim === null) msg = `${nameOf(g, s.thief)} ${s.thief === g.me ? 'hast' : 'hat'} den ${piece}en versetzt – dort war niemand zum Ziehen.`;
-      else if (s.thief === g.me) msg = s.res ? `Du hast bei <b>${esc(g.players[s.victim].name)}</b> diese Karte gezogen:` : `<b>${esc(g.players[s.victim].name)}</b> hatte keine Karten – du bekommst nichts.`;
-      else if (s.victim === g.me) msg = s.res ? `<b>${esc(g.players[s.thief].name)}</b> hat dir diese Karte gezogen:` : `<b>${esc(g.players[s.thief].name)}</b> wollte bei dir ziehen – du hattest keine Karten.`;
-      else msg = `<b>${esc(g.players[s.thief].name)}</b> hat bei <b>${esc(g.players[s.victim].name)}</b> ${s.hadCard ? 'eine Karte gezogen.' : 'gezogen – aber keine Karte bekommen.'}`;
-      const card = s.res ? `<div class="row" style="justify-content:center;margin-top:12px"><div class="rcard big-card" style="background:${RI[s.res].bg}"><span class="ic">${RI[s.res].icon}</span><span class="lbl">${RI[s.res].de}</span></div></div>` : '';
-      return `<h3>${icon} ${piece}</h3><div>${msg}</div>${card}`;
-    }
-    if (p.type === 'dev') {
-      const d = p.data, who = d.by === g.me ? 'Du' : esc(g.players[d.by].name), info = DEV_INFO[d.card];
-      let what = '';
-      if (d.card === 'knight') what = `${who} ${d.by === g.me ? 'versetzt' : 'versetzt'} jetzt den Räuber oder Piraten und zieht eine Karte. <span class="muted">(Ritter gespielt: ${d.knights})</span>`;
-      else if (d.card === 'roadBuilding') what = `${who} ${d.by === g.me ? 'baust' : 'baut'} jetzt 2 Straßen oder Schiffe gratis. Der Zug endet erst, wenn beide gebaut sind.`;
-      else if (d.card === 'yearOfPlenty') what = `${who} ${d.by === g.me ? 'nimmst' : 'nimmt'} sich 2 Rohstoffe von der Bank:<div class="cost-res" style="margin-top:8px">${miniCards(d.res)}</div>`;
-      else if (d.card === 'monopoly') {
-        const mine = d.lost && d.lost[g.me] ? `<div style="margin-top:8px"><b>Du</b> gibst ${d.lost[g.me]}× ${RI[d.res].de} ab.</div>` : '';
-        what = `${who} ${d.by === g.me ? 'wählst' : 'wählt'} Monopol auf <b>${RI[d.res].de}</b> und ${d.by === g.me ? 'erhältst' : 'erhält'} <b>${d.total}</b> Karte(n) von den anderen.${mine}`;
-      }
-      return `<h3>${info.icon} ${info.de} ausgespielt</h3><div><b>${who}</b> ${d.by === g.me ? 'spielst' : 'spielt'} die Karte <b>${info.de}</b>.</div><div style="margin-top:8px">${what}</div>`;
-    }
-    if (p.type === 'trade') {
-      const t = p.data;
-      return `<h3>🤝 Handel abgeschlossen</h3>
-        <div><b>${nameOf(g, t.to)}</b> ${t.to === g.me ? 'hast' : 'hat'} das Angebot von <b>${t.from === g.me ? 'dir' : esc(g.players[t.from].name)}</b> angenommen.</div>
-        <div class="trade-line"><span class="muted">${esc(g.players[t.from].name)} gibt</span><span class="cost-res">${miniCards(t.give)}</span></div>
-        <div class="trade-line"><span class="muted">${esc(g.players[t.to].name)} gibt</span><span class="cost-res">${miniCards(t.get)}</span></div>`;
-    }
-    return '';
-  }
-
   function renderOverlay() {
     const g = st.g, el = document.getElementById('overlay');
     if (!el || !g) return;
     let h = '', key = '';
-    if (st.panel === 'log') {
-      key = 'log';
-      h += `<div class="drawer card"><button class="btn icon close" data-a="closePanel">✕</button><h3>📜 Spielverlauf</h3>
-        <div class="log">${g.log.slice(-150).reverse().map(l => `<div>${esc(l.msg)}</div>`).join('')}</div></div>`;
-    } else if (st.panel === 'costs') {
-      key = 'costs';
-      const color = g.me >= 0 && g.players[g.me].color ? g.players[g.me].color : colorById(g.players[0].colorId);
-      const row = (icon, name, cost, info) => `<div class="cost-row">${icon}<div class="grow"><div class="name">${name}</div><div class="muted">${info}</div></div><div class="cost-res">${miniCards(cost)}</div></div>`;
-      h += `<div class="drawer card"><button class="btn icon close" data-a="closePanel">✕</button><h3>🧾 Baukosten</h3>
-        ${row(pieceIcon('road', color), 'Straße', E.COSTS.road, '0 Siegpunkte')}
-        ${row(pieceIcon('ship', color), 'Schiff', E.COSTS.ship, '0 Siegpunkte')}
-        ${row(pieceIcon('settlement', color), 'Siedlung', E.COSTS.settlement, '1 Siegpunkt')}
-        ${row(pieceIcon('city', color), 'Stadt', E.COSTS.city, '2 Siegpunkte (ersetzt eine Siedlung)')}
-        ${row('<svg viewBox="-24 -30 48 48"><text x="0" y="0" font-size="30" text-anchor="middle">📜</text></svg>', 'Entwicklungskarte', E.COSTS.dev, 'Ritter, Siegpunkt, Fortschritt')}
-        <div class="muted" style="margin-top:10px">Längste Handelsstraße (ab 5) +2 · Größte Rittermacht (ab 3) +2 · Neue Insel besiedeln +${E.ISLAND_BONUS} · Ziel: ${g.settings.vpTarget} ⭐</div></div>`;
-    } else if (st.panel === 'stats') { key = 'stats'; h += statsPage(g); }
+    if (st.panel === 'stats') { key = 'stats'; h += statsPage(g); }
     else if (st.panel === 'trade' && myTurnNow(g) && g.phase === 'main') { key = 'trade'; h += tradeModal(g); }
 
-    if (g.status !== 'lobby') {
-      if (st.rolling) {
-        key += '|rolling';
-        h += modal(`<div class="row" id="rollDice" style="justify-content:center;gap:14px;margin:10px 0">${dieFace(3, false, true, true)}${dieFace(5, true, true, true)}</div>
-          <div class="center muted">${esc(st.rolling.by)} würfelt …</div>`);
-      } else if (st.popups.length) {
-        const p = st.popups[0];
-        key += '|pop' + p.type + (p.data.id || '');
-        h += modal(popupHtml(g, p) + '<button class="btn primary big" style="margin-top:14px" data-a="closePopup">OK</button>', { close: 'closePopup' });
-      } else {
-        const [pk, ph] = promptModal(g);
-        if (pk) { key += '|' + pk; h += ph; }
-      }
+    if (g.status !== 'lobby' && !st.rolling) {
+      const [pk, ph] = promptModal(g);
+      if (pk) { key += '|' + pk; h += ph; }
     }
     el.innerHTML = h;
     // gleiches Fenster wie vorher -> keine erneute Einblend-Animation
@@ -869,27 +882,91 @@
     st.overlayKey = key;
   }
 
-  function statsPage(g) {
-    const stats = g.diceStats || {}, total = g.rollCount || 0;
-    const ways = { 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1 };
+  function diceChart(stats, total) {
     let max = 1;
-    for (let i = 2; i <= 12; i++) max = Math.max(max, stats[i] || 0, total * ways[i] / 36);
-    let bars = '';
-    for (let i = 2; i <= 12; i++) {
-      const v = stats[i] || 0, exp = total * ways[i] / 36;
-      bars += `<div class="bar-col" title="${i}: ${v}× (erwartet ≈ ${exp.toFixed(1)})"><div class="bar-area">
+    for (const i of SUMS) max = Math.max(max, stats[i] || 0, total * WAYS[i] / 36);
+    const bars = SUMS.map(i => {
+      const v = stats[i] || 0, exp = total * WAYS[i] / 36;
+      return `<div class="bar-col" title="${i}: ${v}× (erwartet ≈ ${exp.toFixed(1)})"><div class="bar-area">
         <div class="bar ${i === 7 ? 'seven' : ''}" style="height:${(v / max) * 100}%"><span class="val">${v}</span></div>
         ${total ? `<div class="exp" style="bottom:${(exp / max) * 100}%"></div>` : ''}</div><span class="num">${i}</span></div>`;
+    }).join('');
+    return `<div class="stats-chart">${bars}</div><div class="muted" style="margin-top:6px">Balken = tatsächlich gewürfelt · gestrichelt = statistisch erwartet</div>`;
+  }
+  function diceTable(players, statsBy) {
+    return `<div class="table-wrap"><table class="st"><tr><th>Spieler</th>${SUMS.map(i => `<th>${i}</th>`).join('')}<th>Σ</th></tr>
+      ${players.map((p, idx) => {
+        const s = statsBy[idx] || {};
+        return `<tr><td><span style="color:${p.color || '#93a4bb'}">●</span> ${esc(p.name)}</td>${SUMS.map(i => `<td>${s[i] || 0}</td>`).join('')}<td><b>${SUMS.reduce((n, i) => n + (s[i] || 0), 0)}</b></td></tr>`;
+      }).join('')}</table></div>`;
+  }
+  function statsPage(g) {
+    const total = g.rollCount || 0;
+    return modal(`<h3>📊 Würfelstatistik · ${total} Würfe</h3>${diceChart(g.diceStats || {}, total)}
+      ${g.diceStatsBy ? diceTable(g.players, g.diceStatsBy) : ''}`, { close: 'closePanel', wide: true });
+  }
+
+  // ---------- Archiv: Gesamtstatistik und abgeschlossene Spiele ----------
+  const fmtDate = t => (t ? new Date(t).toLocaleDateString('de-AT', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '–');
+  const historyShell = (title, back, body) => `
+    <header class="topbar"><a href="${back}" class="btn small">← Zurück</a><div class="brand">${title}</div></header>
+    <main class="history-main">${body}</main>`;
+
+  function loadHistory() {
+    const want = st.hist;
+    const then = show => res => {
+      if (st.hist !== want || !st.me) return; // inzwischen woanders
+      if (res.error) { toast(res.error, 'error'); location.hash = ''; return; }
+      show(res);
+    };
+    if (want === 'list') socket.emit('history:list', {}, then(res => renderHistoryList(res.games)));
+    else socket.emit('history:get', { id: want }, then(res => renderHistoryGame(res.game)));
+  }
+
+  function renderHistoryList(games) {
+    if (!games.length) {
+      $app.innerHTML = historyShell('🏆 Statistik', '#', '<section class="card"><div class="muted">Noch kein Spiel abgeschlossen.</div></section>');
+      return;
     }
-    let table = '';
-    if (g.diceStatsBy) {
-      table = `<table class="st"><tr><th>Spieler</th>${[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(i => `<th>${i}</th>`).join('')}<th>Σ</th></tr>
-        ${g.players.map((p, idx) => { const s = g.diceStatsBy[idx] || {}; let sum = 0;
-          const cells = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(i => { sum += s[i] || 0; return `<td>${s[i] || 0}</td>`; }).join('');
-          return `<tr><td><span style="color:${p.color}">●</span> ${esc(p.name)}</td>${cells}<td><b>${sum}</b></td></tr>`; }).join('')}</table>`;
+    const dice = {}, byName = {};
+    let rolls = 0;
+    for (const g of games) {
+      rolls += g.rollCount || 0;
+      for (const i of SUMS) dice[i] = (dice[i] || 0) + ((g.diceStats || {})[i] || 0);
+      g.players.forEach((p, idx) => {
+        const o = byName[p.name] = byName[p.name] || { name: p.name, games: 0, wins: 0, vp: 0, roads: 0, armies: 0, knights: 0, dice: {} };
+        o.games++; o.vp += p.vp; o.knights += p.knights;
+        if (g.winner === idx) o.wins++;
+        if (p.longestRoad) o.roads++;
+        if (p.largestArmy) o.armies++;
+        for (const i of SUMS) o.dice[i] = (o.dice[i] || 0) + (((g.diceStatsBy || [])[idx] || {})[i] || 0);
+      });
     }
-    return modal(`<h3>📊 Würfelstatistik · ${total} Würfe</h3><div class="stats-chart">${bars}</div>
-      <div class="muted" style="margin-top:6px">Balken = tatsächlich gewürfelt · gestrichelt = statistisch erwartet</div>${table}`, { close: 'closePanel', wide: true });
+    const people = Object.values(byName).sort((a, b) => b.wins - a.wins || b.vp / b.games - a.vp / a.games);
+    const ranking = `<div class="table-wrap"><table class="st"><tr><th>Spieler</th><th>Spiele</th><th>Siege</th><th>Siegquote</th><th>Ø ⭐</th><th>Längste Straße</th><th>Rittermacht</th><th>Ritter</th></tr>
+      ${people.map(p => `<tr><td>${esc(p.name)}</td><td>${p.games}</td><td><b>${p.wins}</b></td><td>${Math.round(100 * p.wins / p.games)} %</td><td>${(p.vp / p.games).toFixed(1)}</td><td>${p.roads}×</td><td>${p.armies}×</td><td>${p.knights}</td></tr>`).join('')}</table></div>`;
+    const list = games.map(g => `<a class="game-item history-item" href="#history/${g.id}"><div class="info">
+        <div class="name">${esc(g.name)} <span class="muted">${fmtDate(g.finishedAt)}</span></div>
+        <div class="muted">${g.players.map((p, i) => `${i === g.winner ? '🏆 ' : ''}${esc(p.name)} ${p.vp} ⭐`).join(' · ')}</div></div>
+        <span class="btn small">Ansehen</span></a>`).join('');
+    $app.innerHTML = historyShell('🏆 Statistik', '#', `
+      <section class="card"><h2>Gesamtwertung · ${games.length} ${games.length === 1 ? 'Spiel' : 'Spiele'}</h2>${ranking}</section>
+      <section class="card"><h2>Alle Würfe · ${rolls}</h2>${diceChart(dice, rolls)}${diceTable(people, people.map(p => p.dice))}</section>
+      <section class="card"><h2>Abgeschlossene Spiele</h2>${list}</section>`);
+  }
+
+  function renderHistoryGame(r) {
+    const order = r.players.map((p, i) => i).sort((a, b) => (b === r.winner) - (a === r.winner) || r.players[b].vp - r.players[a].vp);
+    const yes = v => (v ? '✔' : '–');
+    const table = `<div class="table-wrap"><table class="st"><tr><th>Spieler</th><th>⭐</th><th>Siedlungen</th><th>Städte</th><th>Längste Straße</th><th>Rittermacht</th><th>Inselbonus</th><th>SP-Karten</th><th>Ritter</th></tr>
+      ${order.map(i => { const p = r.players[i]; return `<tr><td><span style="color:${p.color}">●</span> ${esc(p.name)}${i === r.winner ? ' 🏆' : ''}</td><td><b>${p.vp}</b></td><td>${p.settlements}</td><td>${p.cities}</td><td>${yes(p.longestRoad)}</td><td>${yes(p.largestArmy)}</td><td>${p.islandBonus}</td><td>${p.vpCards}</td><td>${p.knights}</td></tr>`; }).join('')}</table></div>`;
+    $app.innerHTML = historyShell(esc(r.name), '#history', `
+      <section class="card"><h2>Ergebnis</h2><div class="muted">${fmtDate(r.finishedAt)} · ${r.turns} Züge · Ziel ${r.vpTarget} ⭐</div>${table}</section>
+      <section class="card"><h2>Endstand auf dem Brett</h2><svg class="history-board" id="histBoard" xmlns="http://www.w3.org/2000/svg"></svg></section>
+      <section class="card"><h2>Würfelstatistik · ${r.rollCount} Würfe</h2>${diceChart(r.diceStats, r.rollCount)}${diceTable(r.players, r.diceStatsBy)}</section>
+      <section class="card"><h2>Verlauf</h2><div class="log history-log">${logHtml(r.log, r.players, -1)}</div></section>`);
+    drawBoard({ map: r.map, pieces: r.pieces, players: r.players, status: 'finished', me: -1 }, document.getElementById('histBoard'));
+    window.scrollTo(0, 0);
   }
 
   function tradeModal(g) {
@@ -943,7 +1020,8 @@
     switch (a) {
       case 'panel': st.panel = st.panel === v ? null : v; renderOverlay(); break;
       case 'closePanel': st.panel = null; renderOverlay(); break;
-      case 'closePopup': st.popups.shift(); renderOverlay(); break;
+      case 'toggleLog': st.logOpen = !st.logOpen; renderLog(); break;
+      case 'toggleCosts': st.costsOpen = !st.costsOpen; renderCosts(); break;
       case 'join': socket.emit('game:join', { id: g.id }, res => { if (res && res.error) toast(res.error, 'error'); }); break;
       case 'color': act({ type: 'color', color: v }); break;
       case 'regen': st.ed.sel = null; act({ type: 'regenerate', size: st.ed.size, islands: st.ed.islands }); break;

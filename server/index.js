@@ -33,6 +33,9 @@ async function initDb() {
     created TIMESTAMPTZ NOT NULL DEFAULT now())`);
   await pool.query(`CREATE TABLE IF NOT EXISTS games (
     id SERIAL PRIMARY KEY, state JSONB NOT NULL, updated TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  // Archiv der abgeschlossenen Spiele – bewusst getrennt von "games", damit es beim Löschen erhalten bleibt
+  await pool.query(`CREATE TABLE IF NOT EXISTS game_results (
+    game_id INT PRIMARY KEY, finished TIMESTAMPTZ NOT NULL DEFAULT now(), data JSONB NOT NULL)`);
 
   // Accounts aus APP_USERS ("Name:Passwort,Name:Passwort") anlegen bzw. Passwort aktualisieren
   const spec = process.env.APP_USERS || 'Felix:catan,Günther:catan,Kühlschrank:catan,Jonas:catan';
@@ -53,8 +56,10 @@ async function initDb() {
   // Accounts, die nicht mehr in APP_USERS stehen, entfernen
   await pool.query('DELETE FROM users WHERE NOT (name = ANY($1::text[]))', [names]);
 
-  const r = await pool.query('SELECT id, state FROM games');
+  const r = await pool.query('SELECT id, state, updated FROM games');
   for (const row of r.rows) {
+    // bereits beendete Spiele nachträglich ins Archiv übernehmen (bevor alte Stände gelöscht werden)
+    if (row.state && row.state.status === 'finished') await recordResult(row.state, row.updated);
     if (row.state && row.state.id && row.state.version === E.STATE_VERSION) games.set(row.id, row.state);
     else await pool.query('DELETE FROM games WHERE id = $1', [row.id]); // alter, inkompatibler Spielstand
   }
@@ -67,6 +72,15 @@ function save(g) {
     .catch(e => console.error('Speichern fehlgeschlagen', e));
   saveChains.set(g.id, next);
   return next;
+}
+
+async function recordResult(g, finished) {
+  try {
+    const data = E.gameResult(g);
+    data.finishedAt = data.finishedAt || new Date(finished || Date.now()).getTime();
+    await pool.query('INSERT INTO game_results (game_id, finished, data) VALUES ($1, $2, $3) ON CONFLICT (game_id) DO NOTHING',
+      [g.id, new Date(data.finishedAt), data]);
+  } catch (e) { console.error(`Spiel ${g.id} konnte nicht archiviert werden`, e); }
 }
 
 // ---------- Auth ----------
@@ -133,13 +147,13 @@ io.use(async (socket, next) => {
   } catch (e) { next(new Error('unauthorized')); }
 });
 
+// Laufende und vorbereitete Spiele; beendete stehen im Archiv.
 function gameList() {
-  return [...games.values()].sort((a, b) => b.id - a.id).map(g => ({
+  return [...games.values()].filter(g => g.status !== 'finished').sort((a, b) => b.id - a.id).map(g => ({
     id: g.id, name: g.name, status: g.status, hostId: g.hostId,
     players: g.players.map(p => ({ id: p.userId, name: p.name })),
     size: g.settings.size, islands: g.settings.islands,
     current: g.status === 'playing' ? g.players[g.current].name : null,
-    winner: g.winner !== null && g.winner !== undefined && g.players[g.winner] ? g.players[g.winner].name : null,
   }));
 }
 
@@ -153,6 +167,21 @@ io.on('connection', socket => {
   const reply = (ack, data) => { if (typeof ack === 'function') ack(data); };
 
   socket.on('lobby:list', () => socket.emit('games', gameList()));
+
+  // Archiv: Liste ohne Brett und Verlauf (reicht für die Gesamtstatistik), Details einzeln
+  socket.on('history:list', async (d, ack) => {
+    try {
+      const r = await pool.query("SELECT game_id AS id, data - 'map' - 'pieces' - 'log' AS data FROM game_results ORDER BY finished DESC");
+      reply(ack, { games: r.rows.map(row => ({ id: row.id, ...row.data })) });
+    } catch (e) { console.error(e); reply(ack, { error: 'Archiv konnte nicht geladen werden.' }); }
+  });
+  socket.on('history:get', async (d, ack) => {
+    try {
+      const r = await pool.query('SELECT game_id AS id, data FROM game_results WHERE game_id = $1', [Number(d && d.id) || 0]);
+      if (!r.rows[0]) return reply(ack, { error: 'Dieses Spiel ist nicht im Archiv.' });
+      reply(ack, { game: { id: r.rows[0].id, ...r.rows[0].data } });
+    } catch (e) { console.error(e); reply(ack, { error: 'Spiel konnte nicht geladen werden.' }); }
+  });
 
   socket.on('game:create', async (d, ack) => {
     if (!isEditor(user)) return reply(ack, { error: 'Nur ' + (process.env.MAP_EDITOR || 'Felix') + ' kann Spiele erstellen.' });
@@ -217,6 +246,7 @@ io.on('connection', socket => {
       return reply(ack, { error: e instanceof E.GameError ? e.message : 'Interner Fehler: ' + e.message });
     }
     reply(ack, { ok: true });
+    if (g.status === 'finished' && statusBefore !== 'finished') await recordResult(g);
     await broadcast(g);
     save(g);
     if (g.status !== statusBefore || d.action.type === 'endTurn') io.emit('games', gameList());
